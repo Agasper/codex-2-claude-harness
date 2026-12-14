@@ -258,6 +258,54 @@ def show_status(s):
     print('log:      ' + s['log'])
 
 
+def claude_env():
+    """Give only Claude its user-level proxy, including in restricted reviews."""
+    env = os.environ.copy()
+    directory = env.get('CLAUDE_CONFIG_DIR')
+    hint = Path.home() / '.config/claudectl/claude-config-dir'
+    saved = False
+    if not directory:
+        # A GUI session or a different login shell may not load the user's profile.
+        try:
+            directory = hint.read_text(encoding='utf-8').strip()
+        except FileNotFoundError:
+            pass
+        else:
+            saved = True
+            if len(directory.splitlines()) != 1 or not Path(directory).is_absolute():
+                raise ValueError('Expected one absolute Claude configuration directory in ' + str(hint))
+    root = Path(directory).expanduser() if directory else Path.home() / '.claude'
+    if directory:
+        if not root.is_absolute():
+            raise ValueError('CLAUDE_CONFIG_DIR must be an absolute path')
+        env['CLAUDE_CONFIG_DIR'] = str(root)
+    settings = root / 'settings.json'
+    try:
+        config = json.loads(settings.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        if saved:
+            raise ValueError('Saved Claude profile has no settings.json. Check ' + str(hint)) from None
+        return env
+    except ValueError:
+        raise ValueError('Invalid JSON in ' + str(settings)) from None
+    values = config.get('env', {}) if isinstance(config, dict) else None
+    if not isinstance(values, dict):
+        raise ValueError('Expected an env object in ' + str(settings))
+
+    # Never import arbitrary settings or read project-local .claude files.
+    proxies = ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY')
+    if any(key in values or key.lower() in values for key in proxies):
+        for key in (*proxies, 'NO_PROXY'):
+            for name in (key, key.lower()):
+                env.pop(name, None)
+                if name in values or name.swapcase() in values:
+                    value = values.get(name, values.get(name.swapcase()))
+                    if not isinstance(value, str) or '\0' in value:
+                        raise ValueError('Invalid ' + name + ' in ' + str(settings))
+                    env[name] = value
+    return env
+
+
 def claude_args(m):
     args = ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--add-dir', m['cwd']]
     if m['mode'] == 'review':
@@ -342,7 +390,7 @@ def run_worker(run, background=False):
             previous[sig] = signal.signal(sig, lambda signum, frame: interrupted.append(signum))
         m.update(worker_pid=os.getpid(), state='starting')
         atomic_json(run / 'meta.json', m)
-        env = dict(os.environ)
+        env = claude_env()
         if m.get('effort'):
             # Claude's environment override has higher precedence than --effort.
             env.pop('CLAUDE_CODE_EFFORT_LEVEL', None)

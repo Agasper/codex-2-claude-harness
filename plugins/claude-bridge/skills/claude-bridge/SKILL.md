@@ -9,6 +9,8 @@ Use `claudectl` for Claude task launches rather than assembling `claude -p` comm
 
 ## Launch
 
+Use the installed `claudectl` command. It loads Claude's proxy for the child process from the user settings, including in background reviews. Keep proxy credentials out of prompts, arguments and logs. A shell without `CLAUDE_CONFIG_DIR` can use the directory recorded in `~/.config/claudectl/claude-config-dir`.
+
 ```bash
 claudectl run --cwd /path/to/project --prompt-file task.md --background
 claudectl run --cwd /path/to/project --prompt-file task.md --model opus --effort ultracode --background

@@ -31,6 +31,20 @@ Then run `plugins/claude-bridge/scripts/install.sh` to check prerequisites and p
 
 Requires Claude Code (`claude`) already installed and signed in, Python 3.9+, Git and Bash on macOS/Linux. UltraCode with forwarded subagent events requires Claude Code 2.1.211 or later (2.1.219+ for nested subagent events).
 
+## Claude proxy
+
+For each task, review and resume, the runner reads the proxy from the user settings in
+`$CLAUDE_CONFIG_DIR/settings.json` or `~/.claude/settings.json`. If a login shell or
+GUI does not set `CLAUDE_CONFIG_DIR`, you can put the absolute path to the configuration
+directory on one line in `~/.config/claudectl/claude-config-dir`. An explicit environment
+variable takes precedence and must be absolute after home expansion. If the saved
+directory has no `settings.json`, the runner stops before launching Claude. Update
+or remove the saved path if you move the profile.
+
+When the settings contain a proxy, the runner passes only the HTTP_PROXY, HTTPS_PROXY,
+ALL_PROXY and NO_PROXY settings in both cases to the Claude subprocess. The runner
+leaves its own environment unchanged. Keep proxy credentials in Claude's user settings.
+
 ## claudectl
 
 ```

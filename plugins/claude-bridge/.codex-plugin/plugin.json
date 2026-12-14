@@ -1,6 +1,6 @@
 {
   "name": "claude-bridge",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "Delegate Claude Code and UltraCode tasks from Codex with live progress, cancellation, limits, reviews and resumable sessions",
   "author": {
     "name": "Agasper"

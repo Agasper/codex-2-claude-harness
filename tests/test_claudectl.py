@@ -24,6 +24,12 @@ import json,os,pathlib,signal,subprocess,sys,time
 if '--version' in sys.argv:
     print(os.environ.get('FAKE_VERSION','2.1.278 (Claude Code)')); sys.exit()
 root=pathlib.Path(os.environ['FAKE_ROOT'])
+if os.environ.get('CHECK_PROXY'):
+    keys=('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY')
+    data={name:os.environ[name] for key in keys for name in (key,key.lower()) if name in os.environ}
+    data['config']=os.environ.get('CLAUDE_CONFIG_DIR')
+    data['extra']=os.environ.get('BRIDGE_TEST_EXTRA')
+    (root/'proxy.json').write_text(json.dumps(data))
 (root/'argv.json').write_text(json.dumps(sys.argv[1:]))
 (root/'effort-env.txt').write_text(os.environ.get('CLAUDE_CODE_EFFORT_LEVEL','<unset>'))
 (root/'prompt.txt').write_text(sys.stdin.read())
@@ -69,7 +75,7 @@ class RunnerTests(unittest.TestCase):
         fake.write_text(FAKE)
         fake.chmod(0o755)
         self.runs = self.root / 'runs'
-        self.env = {**os.environ, 'PATH': str(self.bin)+os.pathsep+os.environ['PATH'],
+        self.env = {**os.environ, 'HOME':str(self.root), 'CLAUDE_CONFIG_DIR':'', 'PATH': str(self.bin)+os.pathsep+os.environ['PATH'],
                     'CLAUDE_RUNS_DIR': str(self.runs), 'FAKE_ROOT': str(self.root),
                     'CODEX_THREAD_ID': '', 'CLAUDE_CODE_DISABLE_WORKFLOWS': '',
                     'CLAUDE_CODE_EFFORT_LEVEL': ''}
@@ -105,6 +111,95 @@ class RunnerTests(unittest.TestCase):
 
     def meta(self,run):
         return json.loads((run/'meta.json').read_text())
+
+    def test_background_review_uses_user_proxy_and_refreshes_on_resume(self):
+        config=self.root/'custom profile'
+        config.mkdir()
+        settings=config/'settings.json'
+        proxy='https://user:dummy-secret@proxy.invalid:443'
+        values={'https_proxy':proxy,'NO_PROXY':'localhost','BRIDGE_TEST_EXTRA':'ignored'}
+        settings.write_text(json.dumps({'env':values}))
+        local=self.project/'.claude'
+        local.mkdir()
+        (local/'settings.json').write_text(json.dumps({'env':{'HTTPS_PROXY':'wrong'}}))
+        env={'CLAUDE_CONFIG_DIR':str(config),'CHECK_PROXY':'1','HTTPS_PROXY':'parent',
+             'all_proxy':'parent','HTTP_PROXY':'parent','no_proxy':'parent'}
+        self.cli('review','--cwd',str(self.project),'--background',env=env)
+        run=self.newest()
+        self.wait_for(lambda:self.meta(run)['state']=='done')
+        self.assertEqual(json.loads((self.root/'proxy.json').read_text()),{
+            'HTTPS_PROXY':proxy,'https_proxy':proxy,'NO_PROXY':'localhost','no_proxy':'localhost',
+            'config':str(config),'extra':None})
+        for path in run.iterdir():
+            if path.is_file():
+                self.assertNotIn(b'dummy-secret',path.read_bytes(),path.name)
+        settings.write_text(json.dumps({'env':{'ALL_PROXY':'https://next.invalid'}}))
+        self.cli('resume','--id',run.name,'--prompt','continue',env=env)
+        self.assertEqual(json.loads((self.root/'proxy.json').read_text()),{
+            'ALL_PROXY':'https://next.invalid','all_proxy':'https://next.invalid',
+            'config':str(config),'extra':None})
+
+    def test_default_config_and_shell_without_profile(self):
+        home=self.root/'.claude'
+        home.mkdir()
+        (home/'settings.json').write_text(json.dumps({'env':{'HTTP_PROXY':'default'}}))
+        env={'CHECK_PROXY':'1','HTTP_PROXY':'parent'}
+        self.run_cli(env=env)
+        self.assertEqual(json.loads((self.root/'proxy.json').read_text())['http_proxy'],'default')
+        hint=self.root/'.config/claudectl/claude-config-dir'
+        hint.parent.mkdir(parents=True)
+        other=self.root/'another profile'
+        other.mkdir()
+        (other/'settings.json').write_text(json.dumps({'env':{'HTTP_PROXY':'custom'}}))
+        hint.write_text(str(other)+'\n')
+        self.run_cli(env=env)
+        data=json.loads((self.root/'proxy.json').read_text())
+        self.assertEqual((data['http_proxy'],data['config']),('custom',str(other)))
+        self.run_cli(env={**env,'CLAUDE_CONFIG_DIR':str(home)})
+        self.assertEqual(json.loads((self.root/'proxy.json').read_text())['http_proxy'],'default')
+
+    def test_background_review_rejects_stale_saved_profile(self):
+        hint=self.root/'.config/claudectl/claude-config-dir'
+        hint.parent.mkdir(parents=True)
+        hint.write_text(str(self.root/'removed profile')+'\n')
+        self.cli('review','--cwd',str(self.project),'--background',
+                 env={'HTTPS_PROXY':'https://inherited.invalid'})
+        run=self.newest()
+        self.wait_for(lambda:self.meta(run)['state'] in module.TERMINAL)
+        self.assertEqual(self.meta(run)['state'],'failed')
+        self.assertIn('settings.json',self.meta(run)['stop_reason'])
+        self.assertFalse((self.root/'argv.json').exists())
+        hint.write_text(str(self.root)+'\n/second-line\n')
+        self.run_cli(code=1)
+        self.assertIn('absolute',self.meta(self.newest())['stop_reason'])
+        self.assertFalse((self.root/'argv.json').exists())
+
+    def test_resume_rejects_relative_profile_before_reading_project_settings(self):
+        local=self.project/'.claude'
+        local.mkdir()
+        (local/'settings.json').write_text('invalid project-local data')
+        self.cli('review','--cwd',str(self.project),env={'CLAUDE_CONFIG_DIR':'~/.claude'})
+        original=self.newest()
+        self.cli('resume','--id',original.name,'--prompt','again',code=1,
+                 env={'CLAUDE_CONFIG_DIR':'.claude'})
+        self.assertIn('absolute',self.meta(self.newest())['stop_reason'])
+        self.assertNotIn('--resume',json.loads((self.root/'argv.json').read_text()))
+
+    def test_claude_proxy_is_scoped_and_invalid_config_never_prints_values(self):
+        settings=self.root/'settings.json'
+        with patch.dict(os.environ,{'CLAUDE_CONFIG_DIR':str(self.root),'HTTP_PROXY':'parent'}):
+            self.assertEqual(module.claude_env()['HTTP_PROXY'],'parent')
+            settings.write_text(json.dumps({'env':{'HTTP_PROXY':'child','NO_PROXY':''}}))
+            self.assertEqual(module.claude_env()['HTTP_PROXY'],'child')
+            self.assertEqual(module.claude_env()['no_proxy'],'')
+            self.assertEqual(module.claude_env()['NO_PROXY'],'')
+            self.assertEqual(os.environ['HTTP_PROXY'],'parent')
+        for bad in ['{"dummy-secret":',json.dumps({'env':{'HTTP_PROXY':['dummy-secret']}})]:
+            settings.write_text(bad)
+            result=self.run_cli(code=1,env={'CLAUDE_CONFIG_DIR':str(self.root)})
+            self.assertNotIn('dummy-secret',result.stdout+result.stderr)
+            self.assertNotIn('dummy-secret',self.meta(self.newest())['stop_reason'])
+            self.assertFalse((self.root/'argv.json').exists())
 
     def test_ultracode_flags_and_progress(self):
         self.run_cli('--model','opus','--effort','ultracode','--max-budget-usd','2','--max-turns','5',env={'CLAUDE_CODE_EFFORT_LEVEL':'low'})
